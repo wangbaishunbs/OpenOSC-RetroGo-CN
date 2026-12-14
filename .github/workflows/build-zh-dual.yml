@@ -1,0 +1,38 @@
+name: Build Chinese OpenOSC + RetroGo
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout OpenOSC-RetroGo
+        uses: actions/checkout@v4
+
+      - name: Set up Python and PlatformIO
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/venv/bin/python" -m pip install platformio==6.1.19
+
+      - name: Clone matching OpenOSC v0.23.18
+        run: |
+          git -c advice.detachedHead=false clone --depth 1 --branch v0.23.18 \
+            https://github.com/bve/OpenOSC.git "$RUNNER_TEMP/OpenOSC"
+
+      - name: Build en + zh-CN combined firmware
+        env:
+          OPENOSC_RELEASE_LANGUAGE: zh-CN
+        run: |
+          source "$RUNNER_TEMP/venv/bin/activate"
+          make -j"$(nproc)" \
+            OPENOSC="$RUNNER_TEMP/OpenOSC" \
+            OPENOSC_REF=v0.23.18
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenOSC-RetroGo-zh-CN
+          path: build/combined/dist/
+          if-no-files-found: error
