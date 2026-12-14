@@ -21,14 +21,38 @@ jobs:
           git -c advice.detachedHead=false clone --depth 1 --branch v0.23.18 \
             https://github.com/bve/OpenOSC.git "$RUNNER_TEMP/OpenOSC"
 
-      - name: Build en + zh-CN combined firmware
+      - name: Make Simplified Chinese the default UI language
+        id: patch
+        run: |
+          cd "$RUNNER_TEMP/OpenOSC"
+          git checkout -b zh-default
+          FILE=include/openosc/settings/preferences.hpp
+          python3 - "$FILE" <<'PY'
+          import sys
+          path = sys.argv[1]
+          text = open(path, encoding='utf-8').read()
+          old = 'uint8_t language = 0;'
+          new = 'uint8_t language = 1;'
+          if text.count(old) != 1:
+              raise SystemExit(f'expected exactly one "{old}", found {text.count(old)}')
+          open(path, 'w', encoding='utf-8').write(text.replace(old, new))
+          print('patched default language: 0 (English) -> 1 (zh-CN)')
+          PY
+          git config user.name "build"
+          git config user.email "build@localhost"
+          git add "$FILE"
+          git commit -m "Default UI language: Simplified Chinese"
+          git config uploadpack.allowAnySHA1InWant true
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build en + zh-CN combined firmware (default Chinese)
         env:
           OPENOSC_RELEASE_LANGUAGE: zh-CN
         run: |
           source "$RUNNER_TEMP/venv/bin/activate"
           make -j"$(nproc)" \
             OPENOSC="$RUNNER_TEMP/OpenOSC" \
-            OPENOSC_REF=v0.23.18
+            OPENOSC_REF="${{ steps.patch.outputs.ref }}"
 
       - name: Upload firmware
         uses: actions/upload-artifact@v4
