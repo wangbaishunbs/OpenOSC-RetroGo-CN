@@ -8,6 +8,10 @@ on:
         required: false
         default: ''
 
+# Required for publishing a Release from Actions
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -41,8 +45,10 @@ jobs:
             echo "::error::Could not resolve an OpenOSC tag. Specify one manually in Run workflow."
             exit 1
           fi
-          echo "Building against OpenOSC $REF"
+          RETROGO_REF=$(cat VERSION 2>/dev/null || echo main)
+          echo "Building against OpenOSC $REF / RetroGo $RETROGO_REF"
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "retrogo=$RETROGO_REF" >> "$GITHUB_OUTPUT"
 
       - name: Clone OpenOSC ${{ steps.version.outputs.ref }}
         run: |
@@ -113,9 +119,38 @@ jobs:
           echo "--- VERSION.txt ---"
           cat build/combined/dist/VERSION.txt
 
-      - name: Upload firmware
+      - name: Upload firmware artifact (backup)
         uses: actions/upload-artifact@v4
         with:
           name: OpenOSC-RetroGo-zh-CN-${{ steps.version.outputs.ref }}
           path: build/combined/dist/
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zh-CN-${{ steps.version.outputs.ref }}
+          name: 中文双系统 ${{ steps.version.outputs.ref }}（默认简体中文）
+          body: |
+            ## 中文双系统固件（默认简体中文）
+
+            - OpenOSC: ${{ steps.version.outputs.ref }}
+            - RetroGo: ${{ steps.version.outputs.retrogo }}
+            - 语言: en + zh-CN，**全新设备首次开机即简体中文**
+            - 机型: ZT703S / ZT706S（按型号选对应 .osc）
+
+            ### 刷机步骤
+            1. F1 进原厂，刷**同版本** Recovery 的 `.ZTK`（版本不匹配会报 `FONT PACK IS INVALID`）
+            2. F2 进 Recovery → `BACKUP FACTORY BOOT` → 清理 U 盘腾出连续空间
+            3. 把 `.osc` 放进 `/openosc/UPDATE/` → 选 `Update Firmware`
+            4. `.rgc` 核心放 `/openosc/games/cores/`，ROM 放 `roms/`，BIOS 放 `bios/`
+
+            ### 使用与注意
+            - 开机：不按键=OpenOSC（中文）；F4=RetroGo；F2=Recovery
+            - Retro-Go 游戏界面仍为英文（文字引擎不支持中文）
+            - **USB 口不隔离**：接电脑时不要测市电或浮地电路
+            - 已有 settings.json 的设备语言设置会保留；默认中文补丁只对全新设备生效
+
+            由 GitHub Actions 自动编译发布，版本信息见附件 VERSION.txt。
+          files: build/combined/dist/*
+          fail_on_unmatched_files: false
