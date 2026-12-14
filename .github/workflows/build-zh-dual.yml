@@ -2,6 +2,11 @@ name: Build Chinese OpenOSC + RetroGo
 
 on:
   workflow_dispatch:
+    inputs:
+      openosc_ref:
+        description: 'OpenOSC tag to build (blank = auto-detect latest release)'
+        required: false
+        default: ''
 
 jobs:
   build:
@@ -16,9 +21,33 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/venv/bin/python" -m pip install platformio==6.1.19
 
-      - name: Clone matching OpenOSC v0.23.18
+      - name: Resolve OpenOSC version
+        id: version
         run: |
-          git -c advice.detachedHead=false clone --depth 1 --branch v0.23.18 \
+          REF="${{ inputs.openosc_ref }}"
+          if [ -z "$REF" ]; then
+            echo "No tag specified, auto-detecting latest upstream release..."
+            # Primary: GitHub releases API
+            REF=$(curl -sf https://api.github.com/repos/bve/OpenOSC/releases/latest \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' 2>/dev/null) || REF=""
+            # Fallback: git ls-remote (survives API rate limiting)
+            if [ -z "$REF" ]; then
+              echo "API unavailable, falling back to git ls-remote..."
+              REF=$(git ls-remote --tags --refs https://github.com/bve/OpenOSC.git \
+                | awk -F/ '{print $NF}' | grep -E '^v[0-9]' | sort -V | tail -1)
+            fi
+          fi
+          if [ -z "$REF" ]; then
+            echo "::error::Could not resolve an OpenOSC tag. Specify one manually in Run workflow."
+            exit 1
+          fi
+          echo "Building against OpenOSC $REF"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+      - name: Clone OpenOSC ${{ steps.version.outputs.ref }}
+        run: |
+          git -c advice.detachedHead=false clone --depth 1 \
+            --branch "${{ steps.version.outputs.ref }}" \
             https://github.com/bve/OpenOSC.git "$RUNNER_TEMP/OpenOSC"
 
       - name: Make Simplified Chinese the default UI language
@@ -26,21 +55,39 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/OpenOSC"
           git checkout -b zh-default
-          FILE=include/openosc/settings/preferences.hpp
-          python3 - "$FILE" <<'PY'
-          import sys
-          path = sys.argv[1]
-          text = open(path, encoding='utf-8').read()
-          old = 'uint8_t language = 0;'
-          new = 'uint8_t language = 1;'
-          if text.count(old) != 1:
-              raise SystemExit(f'expected exactly one "{old}", found {text.count(old)}')
-          open(path, 'w', encoding='utf-8').write(text.replace(old, new))
-          print('patched default language: 0 (English) -> 1 (zh-CN)')
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          # Robust: search all headers for a caret-defaulted language field.
+          # Tolerates whitespace/type changes across upstream versions.
+          pattern = re.compile(r'(\b(?:uint8_t|uint16_t|int)\s+language\s*=\s*)0(\s*;)')
+          hits = []
+          for path in Path('.').rglob('*.hpp'):
+              try:
+                  text = path.read_text(encoding='utf-8')
+              except (UnicodeDecodeError, OSError):
+                  continue
+              matches = list(pattern.finditer(text))
+              if len(matches) == 1:
+                  hits.append((path, text, matches[0]))
+
+          if len(hits) != 1:
+              paths = ", ".join(str(h[0]) for h in hits) if hits else "none"
+              raise SystemExit(
+                  f'Expected exactly one default-language field, found {len(hits)} '
+                  f'({paths}). Upstream likely changed preferences.hpp; '
+                  f'the yml patch needs updating.'
+              )
+
+          path, text, m = hits[0]
+          patched = text[:m.start()] + m.group(1) + '1' + m.group(2) + text[m.end():]
+          path.write_text(patched, encoding='utf-8')
+          print(f'patched {path}: default language 0 (English) -> 1 (zh-CN)')
           PY
           git config user.name "build"
           git config user.email "build@localhost"
-          git add "$FILE"
+          git add -A
           git commit -m "Default UI language: Simplified Chinese"
           git config uploadpack.allowAnySHA1InWant true
           echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -54,9 +101,21 @@ jobs:
             OPENOSC="$RUNNER_TEMP/OpenOSC" \
             OPENOSC_REF="${{ steps.patch.outputs.ref }}"
 
+      - name: Stamp version info
+        run: |
+          mkdir -p build/combined/dist
+          cat > build/combined/dist/VERSION.txt <<EOF
+          OpenOSC: ${{ steps.version.outputs.ref }}
+          RetroGo: $(cat VERSION 2>/dev/null || echo main)
+          Language: en + zh-CN (default zh-CN)
+          Built: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+          echo "--- VERSION.txt ---"
+          cat build/combined/dist/VERSION.txt
+
       - name: Upload firmware
         uses: actions/upload-artifact@v4
         with:
-          name: OpenOSC-RetroGo-zh-CN
+          name: OpenOSC-RetroGo-zh-CN-${{ steps.version.outputs.ref }}
           path: build/combined/dist/
           if-no-files-found: error
