@@ -1,0 +1,164 @@
+name: Build Chinese OpenOSC + RetroGo (Pre-release)
+
+on:
+  workflow_dispatch:
+    inputs:
+      openosc_ref:
+        description: 'OpenOSC tag, e.g. v0.23.31 (blank = auto-detect newest pre-release)'
+        required: false
+        default: ''
+
+# Required for publishing a Release from Actions
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout OpenOSC-RetroGo
+        uses: actions/checkout@v4
+
+      - name: Set up Python and PlatformIO
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/venv/bin/python" -m pip install platformio==6.1.19
+
+      - name: Resolve OpenOSC pre-release version
+        id: version
+        run: |
+          REF="${{ inputs.openosc_ref }}"
+          if [ -z "$REF" ]; then
+            echo "No tag specified - looking for the newest OpenOSC pre-release..."
+            # GitHub's /releases/latest endpoint returns STABLE releases only.
+            # Query the full releases list and take the newest one flagged prerelease.
+            REF=$(curl -sf https://api.github.com/repos/bve/OpenOSC/releases \
+              | python3 -c 'import json,sys; rs=json.load(sys.stdin); print(next((r["tag_name"] for r in rs if r.get("prerelease")), ""))' 2>/dev/null) || REF=""
+          fi
+          if [ -z "$REF" ]; then
+            echo "API lookup failed or no pre-release found - falling back to highest tag..."
+            REF=$(git ls-remote --tags --refs https://github.com/bve/OpenOSC.git \
+              | awk -F/ '{print $NF}' \
+              | grep -E '^v[0-9]' \
+              | sort -V | tail -1) || REF=""
+          fi
+          if [ -z "$REF" ]; then
+            echo "::error::Could not resolve an OpenOSC tag. Set openosc_ref manually."
+            exit 1
+          fi
+          echo "Resolved OpenOSC ref: $REF"
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          RETROGO_REF=$(cat VERSION 2>/dev/null || echo main)
+          echo "RetroGo ref: $RETROGO_REF"
+          echo "retrogo=$RETROGO_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Clone OpenOSC ${{ steps.version.outputs.ref }}
+        run: |
+          git -c advice.detachedHead=false clone --depth 1 \
+            --branch "${{ steps.version.outputs.ref }}" \
+            https://github.com/bve/OpenOSC.git "$RUNNER_TEMP/OpenOSC"
+
+      - name: Make Simplified Chinese the default UI language
+        id: patch
+        run: |
+          cd "$RUNNER_TEMP/OpenOSC"
+          git checkout -b zh-default
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          # Robust: search all headers for a caret-defaulted language field.
+          # Tolerates whitespace/type changes across upstream versions.
+          pattern = re.compile(r'(\b(?:uint8_t|uint16_t|int)\s+language\s*=\s*)0(\s*;)')
+          hits = []
+          for path in Path('.').rglob('*.hpp'):
+              try:
+                  text = path.read_text(encoding='utf-8')
+              except (UnicodeDecodeError, OSError):
+                  continue
+              matches = list(pattern.finditer(text))
+              if len(matches) == 1:
+                  hits.append((path, text, matches[0]))
+
+          if len(hits) != 1:
+              paths = ", ".join(str(h[0]) for h in hits) if hits else "none"
+              raise SystemExit(
+                  f'Expected exactly one default-language field, found {len(hits)} '
+                  f'({paths}). Upstream likely changed preferences.hpp; '
+                  f'the yml patch needs updating.'
+              )
+
+          path, text, m = hits[0]
+          patched = text[:m.start()] + m.group(1) + '1' + m.group(2) + text[m.end():]
+          path.write_text(patched, encoding='utf-8')
+          print(f'patched {path}: default language 0 (English) -> 1 (zh-CN)')
+          PY
+          git config user.name "build"
+          git config user.email "build@localhost"
+          git add -A
+          git commit -m "Default UI language: Simplified Chinese"
+          git config uploadpack.allowAnySHA1InWant true
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build en + zh-CN combined firmware (default Chinese)
+        env:
+          OPENOSC_RELEASE_LANGUAGE: zh-CN
+        run: |
+          source "$RUNNER_TEMP/venv/bin/activate"
+          make -j"$(nproc)" \
+            OPENOSC="$RUNNER_TEMP/OpenOSC" \
+            OPENOSC_REF="${{ steps.patch.outputs.ref }}"
+
+      - name: Stamp version info
+        run: |
+          mkdir -p build/combined/dist
+          cat > build/combined/dist/VERSION.txt <<EOF
+          Channel: PRE-RELEASE
+          OpenOSC: ${{ steps.version.outputs.ref }}
+          RetroGo: $(cat VERSION 2>/dev/null || echo main)
+          Language: en + zh-CN (default zh-CN)
+          Built: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          EOF
+          echo "--- VERSION.txt ---"
+          cat build/combined/dist/VERSION.txt
+
+      - name: Upload firmware artifact (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenOSC-RetroGo-zh-CN-PRE-${{ steps.version.outputs.ref }}
+          path: build/combined/dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zh-CN-pre-${{ steps.version.outputs.ref }}
+          name: 中文双系统 预发布 ${{ steps.version.outputs.ref }}（默认简体中文）
+          body: |
+            ## 中文双系统 · 预发布版（默认简体中文）
+
+            - OpenOSC: ${{ steps.version.outputs.ref }}（预发布）
+            - RetroGo: ${{ steps.version.outputs.retrogo }}
+            - 语言: en + zh-CN，**全新设备首次开机即简体中文**
+            - 机型: ZT703S / ZT706S（按型号选对应 .osc）
+
+            ### 刷机步骤
+            1. 从 OpenOSC 同版本 Release 下载**同版本 Recovery `.ZTK`** 和**模块固件**，用 F1 原厂方式先刷 Recovery
+            2. F2 进 Recovery → `BACKUP FACTORY BOOT` → 清理 U 盘腾出连续空间
+            3. 把本 Release 的 `.osc` 放进 `/openosc/UPDATE/` → 选 `Update Firmware`
+            4. 模块升级：Web 管理页 `ESP32-C3 Update` → `Update Recovery`，再 `Update module app`（保留 Wi-Fi 凭据）
+            5. `.rgc` 核心放 `/openosc/games/cores/`，ROM 放 `roms/`，BIOS 放 `bios/`
+
+            ### 预发布版注意
+            - 本机自带"开机自动唤醒无线模块并恢复 Wi-Fi 模式"（0.23.27+ 新特性）；旧版 0.23.18 需手动开电源
+            - 0.23.27 起菜单按任务重新分组，旧教程路径失效
+            - 预发布版可能有未修复问题，**刷机前务必备份**
+            - 开机：不按键=OpenOSC（中文）；F4=RetroGo；F2=Recovery
+            - Retro-Go 游戏界面仍为英文（文字引擎不支持中文）
+            - **USB 口不隔离**：接电脑时不要测市电或浮地电路
+            - 已有 settings.json 的设备语言设置会保留；默认中文补丁只对全新设备生效
+
+            由 GitHub Actions 自动编译发布，版本信息见附件 VERSION.txt。
+          files: build/combined/dist/*
+          fail_on_unmatched_files: false
